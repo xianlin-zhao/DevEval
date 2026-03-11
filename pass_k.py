@@ -11,15 +11,18 @@ import textwrap
 from func_timeout import func_set_timeout
 import func_timeout
 
+SOURCE_CODE_ROOT = Path('/data/zxl/Search2026/Datasets/Source_Code')
 
 def get_parser():
     parser = ArgumentParser()
     parser.add_argument('--output_file', type=Path)
     parser.add_argument('--log_file', type=Path)
-    parser.add_argument('--source_code_root', type=Path, default=Path('Source_Code'))
+    parser.add_argument('--source_code_root', type=Path, default=SOURCE_CODE_ROOT)
     parser.add_argument('--data_file', type=Path, default=Path('data.jsonl')) # data.jsonl
-    parser.add_argument('--k', type=str, default='1,3,5,10') # k in pass_at_k
+    parser.add_argument('--k', type=str, default='1') # k in pass_at_k
     parser.add_argument('--n', type=int, default=1) # number of completions per task
+    parser.add_argument('--failure_log', type=Path, default=Path('failure_details.log'),
+                        help='Log file for failed test details (error messages, stderr, etc.)')
     return parser.parse_args()
 
 
@@ -30,7 +33,22 @@ def adjust_indent(code, new_indent):
     indented_code = textwrap.indent(dedented_code, ' ' * new_indent)
     return indented_code
 
-@func_set_timeout(60)
+
+def _read_process_output(process):
+    """Read stdout/stderr from process; communicate() also waits for process to end (no zombie)."""
+    try:
+        out, err = process.communicate(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        out, err = process.communicate()
+    process.wait()  # no-op if already ended; makes wait semantics explicit
+    return (
+        (out or b'').decode('utf-8', errors='replace'),
+        (err or b'').decode('utf-8', errors='replace'),
+    )
+
+
+@func_set_timeout(30)
 def execution_tests(args, data):
     project_path = os.path.join(args.source_code_root, data['project_path'])
     command = ['python', 'setup.py', 'pytest', '--addopts']
@@ -40,26 +58,28 @@ def execution_tests(args, data):
             while True:
                 process_id = process.pid
                 process_memory = psutil.Process(process_id).memory_info().rss
-                if process_memory > 5 * 1024 * 1024 * 1024: # 5GB memory usage per test
+                if process_memory > 5 * 1024 * 1024 * 1024:  # 5GB memory usage per test
                     process.terminate()
-                    process.wait()
-                    return 'OOM' # Out of Memory
+                    out, err = _read_process_output(process)
+                    msg = f"[OOM] test: {test}\nstdout:\n{out}\nstderr:\n{err}".strip()
+                    return ('OOM', msg)
                 return_code = process.poll()
                 if return_code is not None:
                     if return_code != 0:
-                        process.terminate()
-                        process.wait()
-                        return 'Error' # Execution Error
+                        out, err = _read_process_output(process)
+                        msg = f"test: {test}\nstdout:\n{out}\nstderr:\n{err}".strip() or f"Process exited with code {return_code}"
+                        return ('Error', msg)
                     else:
                         break
         except Exception as e:
             process.terminate()
-            process.wait()
-            return 'Error' # Other Error
+            out, err = _read_process_output(process)
+            msg = f"Exception: {e}\ntest: {test}\nstdout:\n{out}\nstderr:\n{err}".strip()
+            return ('Error', msg)
         finally:
             process.terminate()
             process.wait()
-    return 'Pass' # Pass
+    return ('Pass', '')
 
 
 def compute_pass_at_k(n, c, k):
@@ -101,18 +121,19 @@ def TearDown_evaluation(args, data):
 
 
 def check_correctness(args, data):
+    """Returns (flag, detail) where flag is 'Pass'|'Error'|'TimeOut'|'OOM', detail is error message when not Pass."""
     completion = data['completion']
     if completion == "    pass\n":
-        return 'Error'
+        return ('Error', 'Completion is placeholder "pass" only')
     completion = adjust_indent(completion, data['indent'])
-    
+
     SetUp_evaluation(args, data, completion)
     try:
-        flag = execution_tests(args, data)
-    except func_timeout.exceptions.FunctionTimedOut:
-        flag = 'TimeOut'
+        flag, detail = execution_tests(args, data)
+    except func_timeout.exceptions.FunctionTimedOut as e:
+        flag, detail = 'TimeOut', str(e)
     TearDown_evaluation(args, data)
-    return flag
+    return (flag, detail)
 
 
 def report_results(args, benchmark_data):
@@ -184,7 +205,8 @@ def main(args):
                 finished_data[namespace].add(completion)         
     del finished_data
     print("TODO Completions: ", len(todo_output_data))
-    
+    print("Failure details log: ", os.path.abspath(args.failure_log))
+
     benchmark_data = {}
     with open(args.data_file, 'r') as f:
         for line in f:
@@ -192,15 +214,30 @@ def main(args):
             namespace = js['namespace']
             benchmark_data[namespace] = js
 
+    # Create failure_log at start so it always appears in the directory; failures append below
+    if not args.failure_log.exists():
+        with open(args.failure_log, 'w', encoding='utf-8') as fl:
+            fl.write(json.dumps({"_info": "Failure details (one JSON object per line per failed completion)."}, ensure_ascii=False) + "\n")
+
     with open(args.log_file, 'a') as f:
         for output in tqdm(todo_output_data):
             if output['namespace'] in benchmark_data:
                 data = benchmark_data[output['namespace']]
                 data['completion'] = output['completion']
-                flag = check_correctness(args, data)
+                flag, detail = check_correctness(args, data)
                 output['Result'] = flag
                 f.write(json.dumps(output) + '\n')
                 f.flush()
+                if flag != 'Pass':
+                    entry = {
+                        'namespace': output['namespace'],
+                        'result': flag,
+                        'message': detail,
+                        'completion_preview': (output['completion'][:500] + '...') if len(output['completion']) > 500 else output['completion'],
+                    }
+                    with open(args.failure_log, 'a', encoding='utf-8') as fl:
+                        fl.write(json.dumps(entry, ensure_ascii=False) + '\n')
+                        fl.flush()
 
     report_results(args, benchmark_data)
 
@@ -209,17 +246,30 @@ def test_ground_truth(args):
     data = open(args.data_file, 'r').readlines()
     output_f = open('failed_samples.jsonl', 'w')
 
+    if not args.failure_log.exists():
+        with open(args.failure_log, 'w', encoding='utf-8') as fl:
+            fl.write(json.dumps({"_info": "Ground-truth failure details (one JSON object per line)."}, ensure_ascii=False) + "\n")
+    print("Failure details log: ", os.path.abspath(args.failure_log))
+
     for line in tqdm(data):
         js = json.loads(line)
         tests = set(js['tests'])
         js['tests'] = list(tests)
         try:
-            flag = execution_tests(args, js)
-        except func_timeout.exceptions.FunctionTimedOut:
-            flag = 'TimeOut'
+            flag, detail = execution_tests(args, js)
+        except func_timeout.exceptions.FunctionTimedOut as e:
+            flag, detail = 'TimeOut', str(e)
         if flag != 'Pass':
             print(js['namespace'])
             output_f.write(json.dumps(js) + '\n')
+            entry = {
+                'namespace': js['namespace'],
+                'result': flag,
+                'message': detail,
+            }
+            with open(args.failure_log, 'a', encoding='utf-8') as fl:
+                fl.write(json.dumps(entry, ensure_ascii=False) + '\n')
+                fl.flush()
 
 
 if __name__ == '__main__':
