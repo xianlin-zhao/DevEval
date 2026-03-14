@@ -1,2 +1,4 @@
 failed_samples.jsonl
 failure_details.log
+func_call.log
+__pycache__/

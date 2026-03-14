@@ -1,4 +1,5 @@
 from pathlib import Path
+import csv
 import json
 import subprocess
 import psutil
@@ -11,14 +12,23 @@ import textwrap
 from func_timeout import func_set_timeout
 import func_timeout
 
+# DevEval项目所有源代码的根目录
 SOURCE_CODE_ROOT = Path('/data/zxl/Search2026/Datasets/Source_Code')
+# 要测评的任务文件，例如data.jsonl(测评完整的DevEval)，或可以选DevEval的子集，例如特定某些项目的jsonl文件
+DATA_JSONL = Path('/data/zxl/Search2026/outputData/devEvalCompletionOut/0303_small_cross_test/combined_filtered_cross.jsonl')
+# 测评哪个输出文件(LLM生成的补全结果，需要有namespace和completion字段)
+# 关于pass@k的测评结果(csv)会是一个与OUTPUT_FILE同名的csv文件，包括每个项目的pass@k，以及整体的pass@k
+OUTPUT_FILE = Path('/data/zxl/Search2026/outputData/devEvalCompletionOut/0303_small_cross_test/combined_no_context_completion.jsonl')
+# 跑测评后生成的测评结果文件，会包含"Result"字段，表明是否通过测评
+LOG_FILE = Path('/data/zxl/Search2026/outputData/devEvalCompletionOut/0303_small_cross_test/combined_no_context_test_output.jsonl')
+
 
 def get_parser():
     parser = ArgumentParser()
-    parser.add_argument('--output_file', type=Path)
-    parser.add_argument('--log_file', type=Path)
+    parser.add_argument('--output_file', type=Path, default=OUTPUT_FILE)
+    parser.add_argument('--log_file', type=Path, default=LOG_FILE)
     parser.add_argument('--source_code_root', type=Path, default=SOURCE_CODE_ROOT)
-    parser.add_argument('--data_file', type=Path, default=Path('data.jsonl')) # data.jsonl
+    parser.add_argument('--data_file', type=Path, default=DATA_JSONL) # data.jsonl
     parser.add_argument('--k', type=str, default='1') # k in pass_at_k
     parser.add_argument('--n', type=int, default=1) # number of completions per task
     parser.add_argument('--failure_log', type=Path, default=Path('failure_details.log'),
@@ -165,14 +175,42 @@ def report_results(args, benchmark_data):
                 results[namespace] = 0
             if namespace in passed_completion and completion in passed_completion[namespace]:
                 results[namespace] += 1
-            
-    # Compute Pass@k
+
+    # Group namespaces by project (first segment of namespace, e.g. mrjob.job.MRJob.xxx -> mrjob)
+    project_to_namespaces = {}
+    for namespace in results:
+        project = namespace.split('.')[0] if '.' in namespace else namespace
+        if project not in project_to_namespaces:
+            project_to_namespaces[project] = []
+        project_to_namespaces[project].append(namespace)
+
+    # Compute Pass@k for overall and per project
     k_list = [int(k) for k in args.k.split(',')]
+    k_list = [k for k in k_list if k <= args.n]
+    overall_pass_at_k = {}
+    project_pass_at_k = {project: {} for project in project_to_namespaces}
+
     for k in k_list:
-        if k > args.n:
-            continue
-        pass_at_k = np.mean([compute_pass_at_k(args.n, pass_num, k) for namespace, pass_num in results.items()])
-        print(f'pass_at_{k}: {pass_at_k*100}%')
+        overall_pass_at_k[k] = np.mean([compute_pass_at_k(args.n, results[ns], k) for ns in results])
+        print(f'pass_at_{k}: {overall_pass_at_k[k]*100}%')
+        for project, namespaces in project_to_namespaces.items():
+            if namespaces:
+                project_pass_at_k[project][k] = np.mean([compute_pass_at_k(args.n, results[ns], k) for ns in namespaces])
+            else:
+                project_pass_at_k[project][k] = 0.0
+
+    # Write CSV: same directory as output_file, filename with .csv extension
+    csv_path = args.output_file.with_suffix('.csv')
+    with open(csv_path, 'w', newline='', encoding='utf-8') as f:
+        writer = csv.writer(f)
+        header = ['project'] + [f'pass_at_{k}' for k in k_list]
+        writer.writerow(header)
+        for project in sorted(project_to_namespaces.keys()):
+            row = [project] + [f'{project_pass_at_k[project][k] * 100:.2f}%' for k in k_list]
+            writer.writerow(row)
+        row = ['overall'] + [f'{overall_pass_at_k[k] * 100:.2f}%' for k in k_list]
+        writer.writerow(row)
+    print(f'Results by project written to: {os.path.abspath(csv_path)}')
 
 
 def load_finished_data(args):

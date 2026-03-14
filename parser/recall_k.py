@@ -1,3 +1,5 @@
+from pathlib import Path
+import csv
 import json
 from subprocess import run
 from tqdm import tqdm
@@ -7,14 +9,28 @@ import textwrap
 from add_func_call import process
 
 
+# DevEval项目所有源代码的根目录 
+SOURCE_CODE_ROOT = '/data/zxl/Search2026/Datasets/Source_Code'
+# DevEval测评recall@k时要用到的依赖数据根目录(需要下载)
+DEPENDENCY_DATA_ROOT = '/data/zxl/Search2026/Datasets/Dependency_Data'
+# 要测评的任务文件，例如data.jsonl(测评完整的DevEval)，或可以选DevEval的子集，例如特定某些项目的jsonl文件
+DATA_JSONL = '/data/zxl/Search2026/outputData/devEvalCompletionOut/0303_small_cross_test/combined_filtered_cross.jsonl'
+# 测评哪个输出文件(LLM生成的补全结果，需要有namespace和completion字段)
+# 关于recall@k的测评结果(csv)会与OUTPUT_FILE同名+_recall.csv后缀，里面包括每个项目的recall@k，以及整体的recall@k
+OUTPUT_FILE = '/data/zxl/Search2026/outputData/devEvalCompletionOut/0303_small_cross_test/combined_no_context_completion.jsonl'
+# 跑测评后生成的测评结果文件，会包含每个任务的recall情况，比如生成代码中正确的dependency
+LOG_FILE = '/data/zxl/Search2026/outputData/devEvalCompletionOut/0303_small_cross_test/combined_no_context_recall_output.jsonl'
+
+
 def get_parser():
     parser = ArgumentParser()
-    parser.add_argument('--output_file', type=str)
-    parser.add_argument('--log_file', type=str) 
-    parser.add_argument('--k', type=str)
-    parser.add_argument('--source_code_root', type=str)
-    parser.add_argument('--dependency_data_root', type=str)
-    parser.add_argument('--data_file', type=str)
+    parser.add_argument('--output_file', default=OUTPUT_FILE, type=str)
+    parser.add_argument('--log_file', default=LOG_FILE, type=str) 
+    parser.add_argument('--k', default='1', type=str)
+    parser.add_argument('--source_code_root', default=SOURCE_CODE_ROOT, type=str)
+    parser.add_argument('--dependency_data_root', default=DEPENDENCY_DATA_ROOT, type=str)
+    parser.add_argument('--data_file', default=DATA_JSONL, type=str)
+    # 这个就默认在当前目录下面，这是一个测评recall@k时生成的临时目录，测评完会自动清空
     parser.add_argument('--dependency_tmp_dir', type=str, default='dependency_data_tmp')
     return parser.parse_args()
 
@@ -67,12 +83,44 @@ def report_results(args, k_list, output_data, benchmark_data):
                     results[namespace] = []
                 results[namespace].append(recall)
 
+    # Group namespaces by project (first segment of namespace, e.g. mrjob.job.MRJob.xxx -> mrjob)
+    project_to_namespaces = {}
+    for namespace in results:
+        project = namespace.split('.')[0] if '.' in namespace else namespace
+        if project not in project_to_namespaces:
+            project_to_namespaces[project] = []
+        project_to_namespaces[project].append(namespace)
+
+    # Compute Recall@k overall and per project
+    overall_recall_at_k = {}
+    project_recall_at_k = {project: {} for project in project_to_namespaces}
+    num_namespaces = len(results)
+
     for k in k_list:
-        recall = 0
-        for namespace, recall_list in results.items():
-            recall += max(recall_list[:k])
-        recall /= len(results) # average the recall of samples
-        print(f"Recall@{k}: {recall*100}%\n")
+        if num_namespaces == 0:
+            overall_recall_at_k[k] = 0.0
+        else:
+            overall_recall_at_k[k] = sum(max(recall_list[:k]) for recall_list in results.values()) / num_namespaces
+        print(f"Recall@{k}: {overall_recall_at_k[k]*100}%\n")
+        for project, namespaces in project_to_namespaces.items():
+            if namespaces:
+                project_recall_at_k[project][k] = sum(max(results[ns][:k]) for ns in namespaces) / len(namespaces)
+            else:
+                project_recall_at_k[project][k] = 0.0
+
+    # Write CSV: same directory as output_file, filename with _recall.csv suffix
+    output_path = Path(args.output_file)
+    csv_path = output_path.parent / (output_path.stem + '_recall.csv')
+    with open(csv_path, 'w', newline='', encoding='utf-8') as f:
+        writer = csv.writer(f)
+        header = ['project'] + [f'recall_at_{k}' for k in k_list]
+        writer.writerow(header)
+        for project in sorted(project_to_namespaces.keys()):
+            row = [project] + [f'{project_recall_at_k[project][k] * 100:.2f}%' for k in k_list]
+            writer.writerow(row)
+        row = ['overall'] + [f'{overall_recall_at_k[k] * 100:.2f}%' for k in k_list]
+        writer.writerow(row)
+    print(f"Results by project written to: {os.path.abspath(csv_path)}")
 
 
 def SetUp_evaluation(args, data):
